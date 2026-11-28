@@ -24,7 +24,7 @@ class HongguoScraper(_PluginBase):
     plugin_name = "红果短剧刮削器"
     plugin_desc = "搜索红果短剧，选剧确认后生成 NFO 并下载海报，一站式短剧刮削"
     plugin_icon = "https://raw.githubusercontent.com/7tnv8n8nb7-beep/moviepilot-hongguoscraper/main/icons/HongguoScraper.png"
-    plugin_version = "1.0.0"
+    plugin_version = "1.0.1"
     plugin_author = "WorkBuddy"
     author_url = "https://github.com/7tnv8n8nb7-beep/moviepilot-hongguoscraper"
     plugin_config_prefix = "hongguoscraper_"
@@ -108,12 +108,14 @@ class HongguoScraper(_PluginBase):
         }
         return form, conf
 
-    def update_config(self, config: dict):
-        """保存配置时刷新内存状态。"""
+    def update_config(self, config: dict, plugin_id: str = None) -> bool:
+        """保存配置：先持久化，再刷新内存状态。"""
+        result = super().update_config(config, plugin_id)
         self._enabled = bool(config.get("enabled"))
         self._folder = config.get("folder") or ""
         self._keyword = config.get("keyword") or ""
         self._last_message = config.get("last_message") or ""
+        return result
 
     # ===== 后端 API =====
     def get_api(self) -> List[Dict[str, Any]]:
@@ -141,7 +143,6 @@ class HongguoScraper(_PluginBase):
             "last_message": self._last_message,
         })
         self.update_config(conf)
-        self.save_config(conf)
 
     def api_search(self, keyword: str = None, query: str = None) -> Dict:
         """搜索红果短剧，结果保存在插件状态中。"""
