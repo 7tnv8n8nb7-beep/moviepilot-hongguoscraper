@@ -24,7 +24,7 @@ class HongguoScraper(_PluginBase):
     plugin_name = "红果短剧刮削器"
     plugin_desc = "搜索红果短剧，选剧确认后生成 NFO 并下载海报，一站式短剧刮削"
     plugin_icon = "https://raw.githubusercontent.com/7tnv8n8nb7-beep/moviepilot-hongguoscraper/main/icons/HongguoScraper.png"
-    plugin_version = "1.0.1"
+    plugin_version = "1.0.2"
     plugin_author = "WorkBuddy"
     author_url = "https://github.com/7tnv8n8nb7-beep/moviepilot-hongguoscraper"
     plugin_config_prefix = "hongguoscraper_"
@@ -120,17 +120,19 @@ class HongguoScraper(_PluginBase):
     # ===== 后端 API =====
     def get_api(self) -> List[Dict[str, Any]]:
         # path 为相对路径，MP 会自动注册为 /api/v1/plugin/HongguoScraper/<path>
+        # auth="bear"：详情页按钮点击时前端带的是登录 JWT，必须声明 bear 鉴权，
+        # 否则 MP 默认用 apikey 鉴权，前端请求会 401（日志里看不到搜索、也没有结果）。
         return [
             {"path": "/search", "endpoint": self.api_search, "methods": ["POST", "GET"],
-             "summary": "搜索红果短剧"},
+             "auth": "bear", "summary": "搜索红果短剧"},
             {"path": "/select", "endpoint": self.api_select, "methods": ["POST", "GET"],
-             "summary": "选择一部剧"},
+             "auth": "bear", "summary": "选择一部剧"},
             {"path": "/scrape", "endpoint": self.api_scrape, "methods": ["POST", "GET"],
-             "summary": "确认刮削到文件夹"},
+             "auth": "bear", "summary": "确认刮削到文件夹"},
             {"path": "/folders", "endpoint": self.api_folders, "methods": ["POST", "GET"],
-             "summary": "浏览服务器文件夹"},
+             "auth": "bear", "summary": "浏览服务器文件夹"},
             {"path": "/reset", "endpoint": self.api_reset, "methods": ["POST", "GET"],
-             "summary": "重置选择"},
+             "auth": "bear", "summary": "重置选择"},
         ]
 
     def _persist(self):
