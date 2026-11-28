@@ -1,0 +1,14 @@
+{
+  "HongguoScraper": {
+    "name": "红果短剧刮削器",
+    "description": "搜索红果短剧，选剧确认后生成 NFO 并下载海报，一站式短剧刮削",
+    "labels": "短剧,刮削,媒体库,红果",
+    "version": "1.0.0",
+    "icon": "https://raw.githubusercontent.com/7tnv8n8nb7-beep/moviepilot-hongguoscraper/main/icons/HongguoScraper.png",
+    "author": "WorkBuddy",
+    "level": 1,
+    "history": {
+      "v1.0.0": "首个版本：红果官网搜索、选剧、生成 NFO + 海报 + 背景图"
+    }
+  }
+}
