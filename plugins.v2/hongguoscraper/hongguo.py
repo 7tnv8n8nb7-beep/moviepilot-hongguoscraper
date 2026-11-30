@@ -20,8 +20,8 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
 
 
-def _http_get_json(url: str, timeout: int = 20) -> Optional[dict]:
-    """标准库 GET，返回解析后的 JSON（容忍尾部多余字符）。"""
+def _http_get_json(url: str, timeout: int = 20, retries: int = 3) -> Optional[dict]:
+    """标准库 GET，返回解析后的 JSON；网络抖动/限流时自动重试。"""
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
@@ -30,25 +30,25 @@ def _http_get_json(url: str, timeout: int = 20) -> Optional[dict]:
         "Referer": "https://hongguoduanju.com/",
         "Accept": "application/json, text/plain, */*",
     })
-    try:
-        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
-            raw = resp.read().decode("utf-8", "ignore")
-    except Exception as e:
-        raise RuntimeError(f"请求红果接口失败: {e}")
-
-    # 截取到最后一个 } 之前的完整 JSON（应对尾部追加数据）
-    end = raw.rfind("}")
-    if end < 0:
-        raise RuntimeError("红果接口返回内容不是 JSON")
-    try:
-        return json.loads(raw[:end + 1])
-    except json.JSONDecodeError:
-        # 退而求其次：找第一个 { 到最后一个 }
-        start = raw.find("{")
+    last_err = None
+    for attempt in range(retries):
         try:
-            return json.loads(raw[start:end + 1])
+            with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+                raw = resp.read().decode("utf-8", "ignore")
+            # 截取到最后一个 } 之前的完整 JSON（应对尾部追加数据）
+            end = raw.rfind("}")
+            if end < 0:
+                raise RuntimeError("红果接口返回内容不是 JSON")
+            try:
+                return json.loads(raw[:end + 1])
+            except json.JSONDecodeError:
+                start = raw.find("{")
+                return json.loads(raw[start:end + 1])
         except Exception as e:
-            raise RuntimeError(f"解析红果接口数据失败: {e}")
+            last_err = e
+            if attempt < retries - 1:
+                time.sleep(0.8 * (attempt + 1))
+    raise RuntimeError(f"请求红果接口失败（重试 {retries} 次）: {last_err}")
 
 
 def _year_from_ts(ts) -> Optional[str]:
