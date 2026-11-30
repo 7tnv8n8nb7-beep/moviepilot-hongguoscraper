@@ -74,6 +74,32 @@ def search_keyword(folder_name: str) -> str:
     return cleaned if len(cleaned) >= 2 else (folder_name or "").strip()
 
 
+def keyword_candidates(folder_name: str) -> List[str]:
+    """
+    生成搜索关键词候选（按优先级）：
+    1. 完整清洗名
+    2. 按标点/逗号切分的第一段
+    3. 前若干字符的短词（红果对短词召回更好）
+    去重后返回。
+    """
+    cleaned = normalize_name(folder_name)
+    if not cleaned:
+        return []
+    cands = [cleaned]
+    # 逗号/顿号/空格切分取首段
+    parts = re.split(r"[,，、\s]+", cleaned)
+    for p in parts:
+        if len(p) >= 2 and p not in cands:
+            cands.append(p)
+    # 前缀降级：4 字、2 字（中文短剧名核心通常是开头几个字）
+    for n in (6, 4, 2):
+        if len(cleaned) > n:
+            pre = cleaned[:n]
+            if pre not in cands:
+                cands.append(pre)
+    return cands[:5]
+
+
 def scan_subdirs(path: str, max_items: int = 20) -> List[Dict]:
     """扫描目录下的直接子文件夹（跳过隐藏目录），返回 name/path 列表。"""
     if not path or not os.path.isdir(path):
