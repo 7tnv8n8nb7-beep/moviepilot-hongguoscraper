@@ -38,7 +38,7 @@ class HongguoScraper(_PluginBase):
     plugin_name = "红果短剧刮削器"
     plugin_desc = "搜索红果短剧自动刮削；支持选目录按文件夹名批量刮削 NFO 与海报"
     plugin_icon = "https://raw.githubusercontent.com/7tnv8n8nb7-beep/moviepilot-hongguoscraper/main/icons/HongguoScraper.png"
-    plugin_version = "1.1.0"
+    plugin_version = "1.1.1"
     plugin_author = "WorkBuddy"
     author_url = "https://github.com/7tnv8n8nb7-beep/moviepilot-hongguoscraper"
     plugin_config_prefix = "hongguoscraper_"
@@ -405,15 +405,33 @@ class HongguoScraper(_PluginBase):
                 if skip_existing and os.path.exists(nfo_path):
                     status, detail = "跳过", "已有 tvshow.nfo"
                 else:
-                    kw = hg_batch.search_keyword(name)
-                    if not kw:
+                    keywords = hg_batch.keyword_candidates(name)
+                    if not keywords:
                         status, detail = "失败", "文件夹名无法提取剧名"
                     else:
-                        results = hongguo.search(kw, limit=10)
-                        best = hg_batch.pick_best(name, results, threshold)
+                        # 依次尝试多个关键词，汇总所有候选后取全局最高分
+                        all_results: Dict[str, Dict] = {}
+                        total_found = 0
+                        last_err = None
+                        for kw in keywords:
+                            try:
+                                rs = hongguo.search(kw, limit=20)
+                                total_found += len(rs)
+                                for r in rs:
+                                    sid = r.get("series_id") or r.get("title")
+                                    if sid:
+                                        all_results[str(sid)] = r
+                            except Exception as e:
+                                last_err = str(e)[:120]
+                            if _batch_stop.is_set():
+                                break
+                        best = hg_batch.pick_best(name, list(all_results.values()), threshold)
                         if not best:
                             status = "未匹配"
-                            detail = f"搜索到 {len(results)} 条，最高分低于阈值 {threshold}"
+                            detail = (f"搜索 {len(keywords)} 个词，共 {total_found} 条候选，"
+                                      f"最高分低于阈值 {threshold}")
+                            if last_err:
+                                detail += f"；末次错误：{last_err}"
                         else:
                             item, score = best
                             matched = item.get("title") or ""
