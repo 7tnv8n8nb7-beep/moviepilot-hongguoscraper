@@ -21,6 +21,7 @@ from app.plugins import _PluginBase
 from . import hongguo
 from . import scraper as hg_scraper
 from . import batch as hg_batch
+from . import dm_fetch as hg_dm
 
 # ===== 批量任务运行状态（模块级，避免实例重建丢失）=====
 _batch_lock = threading.Lock()
@@ -32,13 +33,22 @@ _batch_state: Dict[str, Any] = {
 _batch_stop = threading.Event()
 _batch_thread: Any = None
 
+# ===== 弹幕下载任务状态（模块级）=====
+_dm_lock = threading.Lock()
+_dm_state: Dict[str, Any] = {
+    "running": False, "total": 0, "done": 0, "files": 0, "danmaku": 0,
+    "items": [], "started": "", "finished": "", "title": "", "folder": "",
+}
+_dm_stop = threading.Event()
+_dm_thread: Any = None
+
 
 class HongguoScraper(_PluginBase):
     # ===== 插件元信息 =====
     plugin_name = "红果短剧刮削器"
-    plugin_desc = "搜索红果短剧自动刮削；支持选目录按文件夹名批量刮削 NFO 与海报"
+    plugin_desc = "搜索红果短剧刮削 NFO/海报；按目录批量刮削；搜索并下载整剧弹幕（ASS）"
     plugin_icon = "https://raw.githubusercontent.com/7tnv8n8nb7-beep/moviepilot-hongguoscraper/main/icons/HongguoScraper.png"
-    plugin_version = "1.1.1"
+    plugin_version = "1.2.0"
     plugin_author = "WorkBuddy"
     author_url = "https://github.com/7tnv8n8nb7-beep/moviepilot-hongguoscraper"
     plugin_config_prefix = "hongguoscraper_"
@@ -59,6 +69,12 @@ class HongguoScraper(_PluginBase):
     _batch_threshold = 0.5  # 匹配相似度阈值
     _batch_skip_existing = True  # 跳过已有 tvshow.nfo 的目录
     _batch_delay = 0.5     # 每个目录之间的延时（秒），避免请求过快
+
+    # 弹幕配置
+    _dm_folder = ""        # 弹幕下载目标文件夹
+    _dm_max_items = 1000   # 每集最多抓多少条弹幕
+    _dm_duration = 5.0     # 单条弹幕展示时长（秒）
+    _dm_selected: Dict = {}  # 弹幕选中的剧
 
     # ===== 生命周期 =====
     def init_plugin(self, config: dict = None):
@@ -81,6 +97,15 @@ class HongguoScraper(_PluginBase):
                 self._batch_delay = float(config.get("batch_delay", 0.5))
             except (TypeError, ValueError):
                 self._batch_delay = 0.5
+            self._dm_folder = config.get("dm_folder") or ""
+            try:
+                self._dm_max_items = max(1, int(config.get("dm_max_items") or 1000))
+            except (TypeError, ValueError):
+                self._dm_max_items = 1000
+            try:
+                self._dm_duration = float(config.get("dm_duration") or 5.0)
+            except (TypeError, ValueError):
+                self._dm_duration = 5.0
         logger.info(f"红果短剧刮削器 使能={self._enabled} folder={self._folder} batch_root={self._batch_root}")
 
     def get_state(self) -> bool:
@@ -88,6 +113,7 @@ class HongguoScraper(_PluginBase):
 
     def stop_service(self):
         _batch_stop.set()
+        _dm_stop.set()
 
     def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
         """插件设置表单。"""
@@ -189,6 +215,48 @@ class HongguoScraper(_PluginBase):
                                     },
                                 }],
                             },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12},
+                                "content": [{
+                                    "component": "VTextField",
+                                    "props": {
+                                        "model": "dm_folder",
+                                        "label": "弹幕 - 下载目标文件夹",
+                                        "hint": "整剧弹幕 ASS 文件写到这里；文件名与集数对应",
+                                        "persistent-hint": True,
+                                        "placeholder": "/media/短剧/重生高三",
+                                    },
+                                }],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 6},
+                                "content": [{
+                                    "component": "VTextField",
+                                    "props": {
+                                        "model": "dm_max_items",
+                                        "label": "弹幕 - 每集上限",
+                                        "hint": "每集最多抓多少条，默认 1000",
+                                        "persistent-hint": True,
+                                        "type": "number",
+                                    },
+                                }],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 6},
+                                "content": [{
+                                    "component": "VTextField",
+                                    "props": {
+                                        "model": "dm_duration",
+                                        "label": "弹幕 - 显示时长(秒)",
+                                        "hint": "单条弹幕在屏幕上停留的秒数",
+                                        "persistent-hint": True,
+                                        "type": "number",
+                                    },
+                                }],
+                            },
                         ],
                     }
                 ],
@@ -203,6 +271,9 @@ class HongguoScraper(_PluginBase):
             "batch_threshold": self._batch_threshold,
             "batch_skip_existing": self._batch_skip_existing,
             "batch_delay": self._batch_delay,
+            "dm_folder": self._dm_folder,
+            "dm_max_items": self._dm_max_items,
+            "dm_duration": self._dm_duration,
             "last_message": self._last_message,
         }
         return form, conf
@@ -224,6 +295,15 @@ class HongguoScraper(_PluginBase):
             self._batch_threshold = float(config.get("batch_threshold") or 0.5)
         except (TypeError, ValueError):
             self._batch_threshold = 0.5
+        self._dm_folder = config.get("dm_folder") or ""
+        try:
+            self._dm_max_items = max(1, int(config.get("dm_max_items") or 1000))
+        except (TypeError, ValueError):
+            self._dm_max_items = 1000
+        try:
+            self._dm_duration = float(config.get("dm_duration") or 5.0)
+        except (TypeError, ValueError):
+            self._dm_duration = 5.0
         return result
 
     # ===== 后端 API =====
@@ -248,6 +328,16 @@ class HongguoScraper(_PluginBase):
              "auth": "bear", "summary": "查询批量进度"},
             {"path": "/batch_stop", "endpoint": self.api_batch_stop, "methods": ["POST", "GET"],
              "auth": "bear", "summary": "停止批量刮削"},
+            {"path": "/dm_setfolder", "endpoint": self.api_dm_setfolder, "methods": ["POST", "GET"],
+             "auth": "bear", "summary": "设置弹幕下载目录"},
+            {"path": "/dm_select", "endpoint": self.api_dm_select, "methods": ["POST", "GET"],
+             "auth": "bear", "summary": "选择弹幕下载剧目"},
+            {"path": "/dm_download", "endpoint": self.api_dm_download, "methods": ["POST", "GET"],
+             "auth": "bear", "summary": "下载整剧弹幕"},
+            {"path": "/dm_status", "endpoint": self.api_dm_status, "methods": ["POST", "GET"],
+             "auth": "bear", "summary": "查询弹幕下载进度"},
+            {"path": "/dm_stop", "endpoint": self.api_dm_stop, "methods": ["POST", "GET"],
+             "auth": "bear", "summary": "停止弹幕下载"},
         ]
 
     def _persist(self):
@@ -262,6 +352,9 @@ class HongguoScraper(_PluginBase):
             "batch_threshold": self._batch_threshold,
             "batch_skip_existing": self._batch_skip_existing,
             "batch_delay": self._batch_delay,
+            "dm_folder": self._dm_folder,
+            "dm_max_items": self._dm_max_items,
+            "dm_duration": self._dm_duration,
             "last_message": self._last_message,
         })
         self.update_config(conf)
@@ -485,6 +578,103 @@ class HongguoScraper(_PluginBase):
             return {"success": True, "message": "已发出停止指令，将在当前目录处理完后停止"}
         return {"success": False, "message": "当前没有运行中的批量任务"}
 
+    # ---------- 弹幕下载 ----------
+    def api_dm_setfolder(self, path: str = None) -> Dict:
+        """设置弹幕下载目录；path 为空表示回退到上级。"""
+        p = (path or "").strip()
+        if not p:
+            p = os.path.dirname(self._dm_folder or "") or "/"
+        p = os.path.expanduser(p)
+        if not p or not os.path.isdir(p):
+            return {"success": False, "message": f"目录不存在：{p or '(空)'}"}
+        self._dm_folder = p
+        self._last_message = f"弹幕下载目录：{p}"
+        self._persist()
+        return {"success": True, "message": self._last_message, "path": p}
+
+    def api_dm_select(self, series_id: str = None, title: str = None) -> Dict:
+        """选一部剧作为弹幕下载目标（可复用搜索结果，或按 ID 直接指定）。"""
+        sid = str(series_id or "").strip()
+        found = next((r for r in self._results if r.get("series_id") == sid), None)
+        if found:
+            self._dm_selected = dict(found)
+        elif re.match(r"^\d{6,30}$", sid):
+            self._dm_selected = {"series_id": sid, "title": (title or "").strip() or sid}
+        else:
+            return {"success": False, "message": "请先搜索并选择一部剧，或提供有效的 series_id"}
+        self._last_message = f"弹幕目标：{self._dm_selected.get('title')}"
+        self._persist()
+        return {"success": True, "message": self._last_message, "item": self._dm_selected}
+
+    def api_dm_download(self, folder: str = None, max_episodes: int = 0) -> Dict:
+        """启动整剧弹幕下载（后台线程）。"""
+        target = (folder or self._dm_folder or "").strip()
+        sel = self._dm_selected or {}
+        sid = str(sel.get("series_id") or "")
+        if not re.match(r"^\d{6,30}$", sid):
+            return {"success": False, "message": "请先在弹幕区搜索并选择一部剧"}
+        if not target:
+            return {"success": False, "message": "请先设置弹幕下载目录"}
+        with _dm_lock:
+            if _dm_state.get("running"):
+                return {"success": False, "message": "弹幕下载正在进行中"}
+            _dm_stop.clear()
+            _dm_state.update({
+                "running": True, "total": 0, "done": 0, "files": 0, "danmaku": 0,
+                "items": [], "started": time.strftime("%H:%M:%S"), "finished": "",
+                "title": sel.get("title") or sid, "folder": target,
+            })
+        self._dm_folder = target
+        self._last_message = f"弹幕下载已启动：{sel.get('title') or sid} → {target}"
+        self._persist()
+
+        def progress(done, total, idx, ok, msg):
+            with _dm_lock:
+                _dm_state["done"] = done
+                _dm_state["total"] = total
+                _dm_state["items"].append({"index": idx, "ok": ok, "msg": msg})
+
+        def worker():
+            try:
+                res = hg_dm.download_series_danmaku(
+                    sid, target, sel.get("title") or "",
+                    max_episodes=max(0, int(max_episodes or 0)),
+                    max_items=self._dm_max_items,
+                    progress=progress,
+                    should_stop=_dm_stop.is_set,
+                )
+                with _dm_lock:
+                    _dm_state["files"] = res.get("files", 0)
+                    _dm_state["danmaku"] = res.get("danmaku_count", 0)
+                    _dm_state["running"] = False
+                    _dm_state["finished"] = time.strftime("%H:%M:%S")
+                    summary = (f"弹幕完成：{res.get('files', 0)} 集，"
+                               f"共 {res.get('danmaku_count', 0)} 条 → {target}")
+                self._last_message = summary
+            except Exception as e:
+                with _dm_lock:
+                    _dm_state["running"] = False
+                    _dm_state["finished"] = time.strftime("%H:%M:%S")
+                self._last_message = f"弹幕下载失败：{str(e)[:120]}"
+            self._persist()
+            logger.info(self._last_message)
+
+        t = threading.Thread(target=worker, daemon=True)
+        t.start()
+        return {"success": True, "message": self._last_message}
+
+    def api_dm_status(self) -> Dict:
+        with _dm_lock:
+            return {"success": True, **dict(_dm_state)}
+
+    def api_dm_stop(self) -> Dict:
+        with _dm_lock:
+            running = _dm_state.get("running")
+        if running:
+            _dm_stop.set()
+            return {"success": True, "message": "已发出停止指令，将在当前集处理后停止"}
+        return {"success": False, "message": "当前没有运行中的弹幕任务"}
+
     # ===== 详情页（vuetify JSON）=====
     def get_page(self) -> List[dict]:
         page: List[dict] = []
@@ -694,4 +884,134 @@ class HongguoScraper(_PluginBase):
             "props": {"class": "mt-2 ml-2", "variant": "text", "prepend-icon": "mdi-refresh"},
             "events": {"click": {"api": "plugin/HongguoScraper/reset", "method": "post"}},
         })
+
+        # ============ 弹幕下载区 ============
+        page.append({"component": "VDivider", "props": {"class": "my-4"}})
+        page.append({"component": "h3", "text": "弹幕下载（ASS 字幕）",
+                     "props": {"class": "mb-2"}})
+        page.append({
+            "component": "div",
+            "text": "搜索剧 → 点结果右侧「弹幕」→ 下载整剧弹幕到目标文件夹（每集一个 .ass，播放器自动加载）",
+            "props": {"class": "mb-2 text-caption"},
+        })
+        dm_folder = self._dm_folder or ""
+        with _dm_lock:
+            dm_st = dict(_dm_state)
+            dm_items = list(reversed(_dm_state["items"]))
+        page.append({"component": "div",
+                     "text": f"弹幕目录：{dm_folder or '（未选择）'}",
+                     "props": {"class": "mb-2 font-weight-medium"}})
+
+        # 弹幕目录导航
+        if dm_folder and os.path.isdir(dm_folder):
+            parent = os.path.dirname(dm_folder)
+            if parent and parent != dm_folder:
+                page.append({
+                    "component": "VBtn", "text": "← 上一级",
+                    "props": {"size": "small", "variant": "text", "class": "mb-2",
+                              "prepend-icon": "mdi-arrow-up"},
+                    "events": {"click": {
+                        "api": "plugin/HongguoScraper/dm_setfolder?path=" + up.quote(parent),
+                        "method": "post"}},
+                })
+            try:
+                dm_subs = [{"name": n, "path": os.path.join(dm_folder, n)}
+                           for n in sorted(os.listdir(dm_folder))
+                           if os.path.isdir(os.path.join(dm_folder, n)) and not n.startswith(".")]
+            except Exception:
+                dm_subs = []
+            if dm_subs:
+                chips = []
+                for s in dm_subs[:60]:
+                    chips.append({
+                        "component": "VChip", "text": s["name"],
+                        "props": {"size": "small", "class": "mr-1 mb-1", "variant": "outlined",
+                                  "prepend-icon": "mdi-folder"},
+                        "events": {"click": {
+                            "api": "plugin/HongguoScraper/dm_setfolder?path=" + up.quote(s["path"]),
+                            "method": "post"}},
+                    })
+                page.append({"component": "div", "props": {"class": "mb-2"}, "content": chips})
+        for preset in ["/media", "/media/短剧", "/mnt"]:
+            if os.path.isdir(preset) and preset != dm_folder:
+                page.append({
+                    "component": "VChip", "text": "设为 " + preset,
+                    "props": {"size": "small", "class": "mr-1 mb-1", "color": "primary",
+                              "variant": "outlined"},
+                    "events": {"click": {
+                        "api": "plugin/HongguoScraper/dm_setfolder?path=" + up.quote(preset),
+                        "method": "post"}},
+                })
+
+        # 已选弹幕剧
+        dm_sel = self._dm_selected or {}
+        if dm_sel:
+            page.append({
+                "component": "div",
+                "props": {"class": "pa-3 mb-3 rounded", "style": "background:rgba(0,0,0,.06)"},
+                "content": [
+                    {"component": "strong", "text": "弹幕目标：" + (dm_sel.get("title") or "")},
+                    {"component": "div", "text": "ID：" + str(dm_sel.get("series_id") or ""),
+                     "props": {"class": "text-caption"}},
+                ],
+            })
+
+        # 若当前有搜索结果，每条后面加「弹幕」按钮
+        if self._results:
+            page.append({"component": "div", "text": "选为弹幕目标：",
+                         "props": {"class": "mb-1 text-caption"}})
+            dm_chips = []
+            for item in self._results[:20]:
+                sid = str(item.get("series_id") or "")
+                t = (item.get("title") or "")[:16]
+                dm_chips.append({
+                    "component": "VChip", "text": "弹幕 · " + t,
+                    "props": {"size": "small", "class": "mr-1 mb-1", "color": "deep-orange",
+                              "variant": "outlined", "prepend-icon": "mdi-comment-text-multiple"},
+                    "events": {"click": {
+                        "api": "plugin/HongguoScraper/dm_select?series_id=" + up.quote(sid)
+                              + "&title=" + up.quote(item.get("title") or ""),
+                        "method": "post"}},
+                })
+            page.append({"component": "div", "props": {"class": "mb-3"}, "content": dm_chips})
+
+        page.append({
+            "component": "div",
+            "text": (f"进度：{dm_st['done']}/{dm_st['total']} · 文件 {dm_st['files']} · "
+                     f"弹幕 {dm_st['danmaku']} 条 "
+                     f"[{'运行中' if dm_st['running'] else '已停止/完成'}]"),
+            "props": {"class": "mb-2 text-caption"},
+        })
+        page.append({
+            "component": "VBtn", "text": "下载整剧弹幕",
+            "props": {"color": "deep-orange", "class": "mr-2 mb-2",
+                      "prepend-icon": "mdi-download",
+                      "disabled": not bool(dm_sel.get("series_id") and dm_folder) or dm_st["running"]},
+            "events": {"click": {"api": "plugin/HongguoScraper/dm_download", "method": "post"}},
+        })
+        page.append({
+            "component": "VBtn", "text": "刷新状态",
+            "props": {"class": "mr-2 mb-2", "variant": "text",
+                      "prepend-icon": "mdi-refresh"},
+            "events": {"click": {"api": "plugin/HongguoScraper/dm_status", "method": "post"}},
+        })
+        if dm_st["running"]:
+            page.append({
+                "component": "VBtn", "text": "停止",
+                "props": {"color": "error", "class": "mb-2", "variant": "outlined",
+                          "prepend-icon": "mdi-stop"},
+                "events": {"click": {"api": "plugin/HongguoScraper/dm_stop", "method": "post"}},
+            })
+        if dm_items:
+            page.append({"component": "div", "text": "下载明细：",
+                         "props": {"class": "font-weight-medium mb-1"}})
+            for r in dm_items[:30]:
+                label = f"[{'✓' if r.get('ok') else '✗'}] 第 {r.get('index')} 集"
+                if r.get("msg"):
+                    label += f" — {r['msg']}"
+                page.append({
+                    "component": "div", "text": label,
+                    "props": {"class": "text-caption mb-1",
+                              "style": "color:" + ("green" if r.get("ok") else "orange")},
+                })
         return page
