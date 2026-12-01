@@ -46,9 +46,9 @@ _dm_thread: Any = None
 class HongguoScraper(_PluginBase):
     # ===== 插件元信息 =====
     plugin_name = "红果短剧刮削器"
-    plugin_desc = "搜索红果短剧刮削 NFO/海报；按目录批量刮削；搜索并下载整剧弹幕（ASS）"
+    plugin_desc = "搜索红果短剧刮削 NFO/海报；按目录批量刮削；弹幕下载可合并为 S01E01 单集 ASS"
     plugin_icon = "https://raw.githubusercontent.com/7tnv8n8nb7-beep/moviepilot-hongguoscraper/main/icons/HongguoScraper.png"
-    plugin_version = "1.2.0"
+    plugin_version = "1.3.0"
     plugin_author = "WorkBuddy"
     author_url = "https://github.com/7tnv8n8nb7-beep/moviepilot-hongguoscraper"
     plugin_config_prefix = "hongguoscraper_"
@@ -74,6 +74,9 @@ class HongguoScraper(_PluginBase):
     _dm_folder = ""        # 弹幕下载目标文件夹
     _dm_max_items = 1000   # 每集最多抓多少条弹幕
     _dm_duration = 5.0     # 单条弹幕展示时长（秒）
+    _dm_merge = True       # 合并全季弹幕为一个 S01E01 字幕
+    _dm_keep_episodes = False  # 合并时是否同时保留每集字幕
+    _dm_scale = 1.0        # 合并时间轴时长倍率（微调用）
     _dm_selected: Dict = {}  # 弹幕选中的剧
 
     # ===== 生命周期 =====
@@ -106,6 +109,14 @@ class HongguoScraper(_PluginBase):
                 self._dm_duration = float(config.get("dm_duration") or 5.0)
             except (TypeError, ValueError):
                 self._dm_duration = 5.0
+            self._dm_merge = bool(config.get("dm_merge", True))
+            self._dm_keep_episodes = bool(config.get("dm_keep_episodes", False))
+            try:
+                self._dm_scale = float(config.get("dm_scale") or 1.0)
+            except (TypeError, ValueError):
+                self._dm_scale = 1.0
+            if self._dm_scale <= 0:
+                self._dm_scale = 1.0
         logger.info(f"红果短剧刮削器 使能={self._enabled} folder={self._folder} batch_root={self._batch_root}")
 
     def get_state(self) -> bool:
@@ -257,6 +268,46 @@ class HongguoScraper(_PluginBase):
                                     },
                                 }],
                             },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12},
+                                "content": [{
+                                    "component": "VSwitch",
+                                    "props": {
+                                        "model": "dm_merge",
+                                        "label": "合并全季弹幕为单集字幕（S01E01）",
+                                        "hint": "适合一部短剧只有 S01E01 一个视频、里面含全部集数的情况；按每集时长顺延时间轴，输出一个 ASS",
+                                        "persistent-hint": True,
+                                    },
+                                }],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 6},
+                                "content": [{
+                                    "component": "VTextField",
+                                    "props": {
+                                        "model": "dm_scale",
+                                        "label": "合并 - 时长倍率",
+                                        "hint": "合并视频与红果时长不一致时微调，如 1.02；默认 1.0",
+                                        "persistent-hint": True,
+                                        "type": "number",
+                                    },
+                                }],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 6},
+                                "content": [{
+                                    "component": "VSwitch",
+                                    "props": {
+                                        "model": "dm_keep_episodes",
+                                        "label": "合并时保留每集 ASS",
+                                        "hint": "调试用，默认关闭",
+                                        "persistent-hint": True,
+                                    },
+                                }],
+                            },
                         ],
                     }
                 ],
@@ -274,6 +325,9 @@ class HongguoScraper(_PluginBase):
             "dm_folder": self._dm_folder,
             "dm_max_items": self._dm_max_items,
             "dm_duration": self._dm_duration,
+            "dm_merge": self._dm_merge,
+            "dm_scale": self._dm_scale,
+            "dm_keep_episodes": self._dm_keep_episodes,
             "last_message": self._last_message,
         }
         return form, conf
@@ -304,6 +358,14 @@ class HongguoScraper(_PluginBase):
             self._dm_duration = float(config.get("dm_duration") or 5.0)
         except (TypeError, ValueError):
             self._dm_duration = 5.0
+        self._dm_merge = bool(config.get("dm_merge", True))
+        self._dm_keep_episodes = bool(config.get("dm_keep_episodes", False))
+        try:
+            self._dm_scale = float(config.get("dm_scale") or 1.0)
+        except (TypeError, ValueError):
+            self._dm_scale = 1.0
+        if self._dm_scale <= 0:
+            self._dm_scale = 1.0
         return result
 
     # ===== 后端 API =====
@@ -355,6 +417,9 @@ class HongguoScraper(_PluginBase):
             "dm_folder": self._dm_folder,
             "dm_max_items": self._dm_max_items,
             "dm_duration": self._dm_duration,
+            "dm_merge": self._dm_merge,
+            "dm_scale": self._dm_scale,
+            "dm_keep_episodes": self._dm_keep_episodes,
             "last_message": self._last_message,
         })
         self.update_config(conf)
@@ -623,6 +688,8 @@ class HongguoScraper(_PluginBase):
                 "running": True, "total": 0, "done": 0, "files": 0, "danmaku": 0,
                 "items": [], "started": time.strftime("%H:%M:%S"), "finished": "",
                 "title": sel.get("title") or sid, "folder": target,
+                "merged": False, "merged_file": "", "merged_count": 0,
+                "duration": 0.0,
             })
         self._dm_folder = target
         self._last_message = f"弹幕下载已启动：{sel.get('title') or sid} → {target}"
@@ -642,14 +709,27 @@ class HongguoScraper(_PluginBase):
                     max_items=self._dm_max_items,
                     progress=progress,
                     should_stop=_dm_stop.is_set,
+                    merge=self._dm_merge,
+                    keep_episode_files=self._dm_keep_episodes,
+                    duration_scale=self._dm_scale,
+                    default_duration=self._dm_duration,
                 )
                 with _dm_lock:
                     _dm_state["files"] = res.get("files", 0)
                     _dm_state["danmaku"] = res.get("danmaku_count", 0)
+                    _dm_state["merged"] = res.get("merged", False)
+                    _dm_state["merged_file"] = res.get("merged_file", "")
+                    _dm_state["merged_count"] = res.get("merged_count", 0)
+                    _dm_state["duration"] = res.get("total_duration", 0.0)
                     _dm_state["running"] = False
                     _dm_state["finished"] = time.strftime("%H:%M:%S")
-                    summary = (f"弹幕完成：{res.get('files', 0)} 集，"
-                               f"共 {res.get('danmaku_count', 0)} 条 → {target}")
+                    if res.get("merged"):
+                        summary = (f"弹幕完成：已合并 {res.get('merged_count', 0)} 条 / "
+                                   f"{res.get('total_duration', 0) / 60:.1f} 分钟 → "
+                                   f"{res.get('merged_file', '')}")
+                    else:
+                        summary = (f"弹幕完成：{res.get('files', 0)} 集，"
+                                   f"共 {res.get('danmaku_count', 0)} 条 → {target}")
                 self._last_message = summary
             except Exception as e:
                 with _dm_lock:
@@ -891,7 +971,10 @@ class HongguoScraper(_PluginBase):
                      "props": {"class": "mb-2"}})
         page.append({
             "component": "div",
-            "text": "搜索剧 → 点结果右侧「弹幕」→ 下载整剧弹幕到目标文件夹（每集一个 .ass，播放器自动加载）",
+            "text": ("搜索剧 → 点结果「弹幕」→ 下载。当前："
+                     + ("合并模式：全季弹幕按每集时长顺延，输出 1 个 S01E01 字幕"
+                        if self._dm_merge else "分集模式：每集一个 .ass")
+                     + "（设置页可切换）"),
             "props": {"class": "mb-2 text-caption"},
         })
         dm_folder = self._dm_folder or ""
@@ -975,15 +1058,22 @@ class HongguoScraper(_PluginBase):
                 })
             page.append({"component": "div", "props": {"class": "mb-3"}, "content": dm_chips})
 
+        progress_line = (f"进度：{dm_st['done']}/{dm_st['total']} · 文件 {dm_st['files']} · "
+                         f"弹幕 {dm_st['danmaku']} 条 "
+                         f"[{'运行中' if dm_st['running'] else '已停止/完成'}]")
         page.append({
-            "component": "div",
-            "text": (f"进度：{dm_st['done']}/{dm_st['total']} · 文件 {dm_st['files']} · "
-                     f"弹幕 {dm_st['danmaku']} 条 "
-                     f"[{'运行中' if dm_st['running'] else '已停止/完成'}]"),
-            "props": {"class": "mb-2 text-caption"},
+            "component": "div", "text": progress_line,
+            "props": {"class": "mb-1 text-caption"},
         })
+        if dm_st.get("merged_file"):
+            page.append({
+                "component": "div",
+                "text": (f"合并字幕：{dm_st['merged_file']} · {dm_st.get('merged_count', 0)} 条 · "
+                         f"时间轴 {dm_st.get('duration', 0) / 60:.1f} 分钟"),
+                "props": {"class": "mb-2 text-caption", "style": "color:green"},
+            })
         page.append({
-            "component": "VBtn", "text": "下载整剧弹幕",
+            "component": "VBtn", "text": ("下载并合并全季弹幕" if self._dm_merge else "下载整剧弹幕"),
             "props": {"color": "deep-orange", "class": "mr-2 mb-2",
                       "prepend-icon": "mdi-download",
                       "disabled": not bool(dm_sel.get("series_id") and dm_folder) or dm_st["running"]},
