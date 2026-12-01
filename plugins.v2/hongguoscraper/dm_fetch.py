@@ -387,9 +387,18 @@ def _escape_ass(text: str) -> str:
 
 
 def items_to_ass(items: List[Dict], title: str, default_duration: float = 5.0,
-                 max_ei: int = 8) -> str:
-    """把弹幕列表转成 ASS 文本。同屏密集弹幕用简单分槽减少重叠。"""
+                 max_ei: int = 8, markers: Optional[List[Tuple[float, str]]] = None) -> str:
+    """把弹幕列表转成 ASS 文本。同屏密集弹幕用简单分槽减少重叠。
+
+    markers: [(秒, 文字)]，写成 ASS Comment 行，播放器忽略，方便核对每集起始时间。
+    """
     lines = [ASS_HEADER.format(title=_escape_ass(title or "红果弹幕"))]
+    if markers:
+        for t, label in sorted(markers, key=lambda x: float(x[0])):
+            stamp = _ass_time(float(t))
+            lines.append(
+                f"Comment: 0,{stamp},{stamp},Default,,0,0,0,,{_escape_ass(str(label))}\n"
+            )
     # 按 0.5 秒粒度分槽，轮转 vertical margin 减少堆叠
     lane = 0
     prev_time = -10.0
@@ -415,12 +424,48 @@ def items_to_ass(items: List[Dict], title: str, default_duration: float = 5.0,
 
 # ---------- 4. 下载整剧 ----------
 
+VIDEO_EXTS = (".mp4", ".mkv", ".ts", ".avi", ".mov", ".flv", ".webm", ".m4v", ".rmvb", ".wmv")
+
+
+def _detect_video_stem(folder: str, safe_title: str) -> str:
+    """优先找目录（含 Season 01 子目录）里的 S01E01 视频，用它的文件名做合并字幕名。"""
+    candidates = []
+    for base in (folder, os.path.join(folder, "Season 01"), os.path.join(folder, "season 01")):
+        if not os.path.isdir(base):
+            continue
+        try:
+            names = sorted(os.listdir(base))
+        except Exception:
+            continue
+        for name in names:
+            if name.lower().endswith(VIDEO_EXTS):
+                candidates.append(os.path.splitext(name)[0])
+    if candidates:
+        for stem in candidates:
+            if re.search(r"(?i)s0*1\s*e0*1", stem):
+                return stem
+        for stem in candidates:
+            if re.search(r"(?i)e0*1\b", stem):
+                return stem
+        return candidates[0]
+    return f"{safe_title} - S01E01"
+
+
 def download_series_danmaku(series_id: str, folder: str, title: str = "",
                             max_episodes: int = 0, max_items: int = MAX_ITEMS,
-                            progress=None, should_stop=None) -> Dict:
+                            progress=None, should_stop=None,
+                            merge: bool = False, keep_episode_files: bool = False,
+                            duration_scale: float = 1.0, output_name: str = "",
+                            default_duration: float = 5.0) -> Dict:
     """
-    下载整剧弹幕到 folder。每集一个 ASS 文件：{剧名} - E{集数}.ass
-    progress: 可选回调 (done, total, current_title, ok, msg)
+    下载整剧弹幕到 folder。
+
+    默认每集一个 ASS：{剧名} - E{集数}.ass
+    merge=True 时：按每集时长顺延时间轴，把所有集弹幕合并成一个 ASS，文件名自动匹配
+    目录里的 S01E01 视频（找不到则用 {剧名} - S01E01.ass）。
+    keep_episode_files=True 可在合并模式下同时保留每集 ASS。
+    duration_scale 用于微调偏移（用户合并视频时长与上游不一致时，例如 1.02）。
+    progress: 可选回调 (done, total, current_index, ok, msg)
     should_stop: 可选回调 () -> bool
     返回汇总 dict。
     """
@@ -428,6 +473,8 @@ def download_series_danmaku(series_id: str, folder: str, title: str = "",
         "success": False, "series_id": series_id, "folder": folder,
         "total": 0, "done": 0, "files": 0, "danmaku_count": 0,
         "errors": [], "written": [],
+        "merged": False, "merged_file": "", "merged_count": 0,
+        "total_duration": 0.0,
     }
     ok, episodes, err = fetch_episodes(series_id)
     if not ok:
@@ -442,34 +489,87 @@ def download_series_danmaku(series_id: str, folder: str, title: str = "",
         result["errors"].append(f"无法创建目录: {str(e)[:100]}")
         return result
     safe_title = re.sub(r'[\\/:*?"<>|]', "_", (title or "").strip()) or "红果短剧"
+
+    collected_by_episode: List[Tuple[int, List[Dict], float]] = []
+    valid_durations = [int(ep.get("duration") or 0) for ep in episodes
+                       if int(ep.get("duration") or 0) > 0]
+    fallback_duration = (sum(valid_durations) / len(valid_durations)) if valid_durations else 90.0
+
     for ep in episodes:
         if should_stop and should_stop():
             result["errors"].append("已停止")
             break
         idx = ep.get("index") or 0
         vid = ep.get("vid") or ""
+        duration = int(ep.get("duration") or 0) or fallback_duration
         items, dm_err = fetch_danmaku(series_id, vid, max_items=max_items)
-        dest = os.path.join(folder, f"{safe_title} - E{idx:03d}.ass")
         file_ok = False
         if items:
-            try:
-                ass = items_to_ass(items, f"{safe_title} 第{idx}集")
-                with open(dest, "w", encoding="utf-8-sig") as f:
-                    f.write(ass)
-                file_ok = True
-                result["files"] += 1
-                result["danmaku_count"] += len(items)
-                result["written"].append({"index": idx, "file": dest, "count": len(items)})
-            except Exception as e:
-                result["errors"].append(f"E{idx:03d} 写入失败: {str(e)[:80]}")
+            collected_by_episode.append((idx, items, float(duration)))
+            if not merge or keep_episode_files:
+                dest = os.path.join(folder, f"{safe_title} - E{idx:03d}.ass")
+                try:
+                    ass = items_to_ass(items, f"{safe_title} 第{idx}集",
+                                       default_duration=default_duration)
+                    with open(dest, "w", encoding="utf-8-sig") as f:
+                        f.write(ass)
+                    file_ok = True
+                    result["files"] += 1
+                    result["written"].append({"index": idx, "file": dest, "count": len(items)})
+                except Exception as e:
+                    result["errors"].append(f"E{idx:03d} 写入失败: {str(e)[:80]}")
         else:
             result["errors"].append(f"E{idx:03d} 无弹幕" + (f"（{dm_err}）" if dm_err else ""))
         result["done"] += 1
         if progress:
             try:
-                progress(result["done"], result["total"], idx, file_ok, dm_err)
+                progress(result["done"], result["total"], idx,
+                         file_ok or (merge and bool(items)), dm_err)
             except Exception:
                 pass
+
+    result["danmaku_count"] = sum(len(items) for _, items, _ in collected_by_episode)
+
+    if merge and collected_by_episode:
+        try:
+            scale = float(duration_scale or 1.0)
+            if scale <= 0:
+                scale = 1.0
+        except (TypeError, ValueError):
+            scale = 1.0
+        offset = 0.0
+        merged_items: List[Dict] = []
+        markers: List[Tuple[float, str]] = []
+        for idx, items, duration in collected_by_episode:
+            markers.append((offset, f"第{idx}集 起（{offset:.1f}s，本集 {duration:.0f}s）"))
+            for it in items:
+                merged_items.append({
+                    "time": float(it.get("time") or 0) + offset,
+                    "text": it.get("text") or "",
+                    "color": it.get("color") or "FFFFFF",
+                })
+            offset += duration * scale
+        merged_items.sort(key=lambda it: it["time"])
+        stem = (output_name or "").strip() or _detect_video_stem(folder, safe_title)
+        stem = re.sub(r'[\\/:*?"<>|]', "_", stem)
+        dest = os.path.join(folder, f"{stem}.ass")
+        try:
+            ass = items_to_ass(merged_items, f"{safe_title} 全季弹幕（合并）",
+                               default_duration=default_duration, markers=markers)
+            with open(dest, "w", encoding="utf-8-sig") as f:
+                f.write(ass)
+            result["merged"] = True
+            result["merged_file"] = dest
+            result["merged_count"] = len(merged_items)
+            result["total_duration"] = offset
+            result["files"] += 1
+            result["written"].append({
+                "index": 0, "file": dest, "count": len(merged_items),
+                "merged": True,
+            })
+        except Exception as e:
+            result["errors"].append(f"合并字幕写入失败: {str(e)[:100]}")
+
     result["success"] = result["files"] > 0
     return result
 
